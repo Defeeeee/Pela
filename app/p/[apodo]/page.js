@@ -77,6 +77,9 @@ export default async function PerfilPage({ params }) {
           <Dato valor={`🔥 ${pelardle.currentStreak}`} etiqueta="Racha actual" />
           <Dato valor={`🏆 ${pelardle.maxStreak}`} etiqueta="Mejor racha" />
         </div>
+        {/* Los mismos números que el modal de Pelardle, que lleva la misma nota:
+            si sólo la llevara uno, el legajo parecería contradecirlo. */}
+        <p className="perfil-incidente">Estadísticas excluyendo el incidente del 4 de Noviembre</p>
 
         <h2 className="perfil-seccion">Agarrá.io</h2>
         <div className="perfil-grilla">
@@ -205,6 +208,14 @@ function EstilosPerfil() {
         font-size: 0.68rem;
         line-height: 1.5;
         margin: 20px 0 0;
+      }
+
+      .perfil-incidente {
+        color: rgba(255, 196, 0, 0.75);
+        font-size: 0.68rem;
+        font-style: italic;
+        letter-spacing: 0.02em;
+        margin: 8px 0 0;
       }
 
       .perfil-vacio {

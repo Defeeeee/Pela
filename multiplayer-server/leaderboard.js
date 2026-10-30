@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { diaAnterior, ultimoContable } from "./pelardle-excluidos.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -59,6 +60,16 @@ export class LeaderboardStore {
     this.dirPath = dataDir;
 
     /**
+     * Días hábiles que no cuentan para el historial de ESTE store.
+     *
+     * Es una opción y no una constante porque la clase la usan seis juegos
+     * diarios y el incidente fue de uno solo: el 4 de noviembre se trabó
+     * Pelardle, no las palas ni bit golf. Sólo el store de Pelardle la recibe
+     * (ver `server.js`); los demás arrancan con el conjunto vacío.
+     */
+    this.diasExcluidos = new Set((options.diasExcluidos || []).map(Number));
+
+    /**
      * De dónde salen las cuentas y los apodos.
      *
      * Las identidades viven en UN solo lugar —el store de Pelardle, que es
@@ -80,6 +91,10 @@ export class LeaderboardStore {
     this.apodos = {};
     this.records = {}; // playerId -> { escapecv, agarra, clicker, updatedAt }
     this.inProgress = new Map(); // `${puzzle}_${playerId}` -> { attemptsCount, guesses, solved, finished }
+    // Migraciones de datos ya aplicadas, para que cada una corra una sola vez.
+    // Se persiste: el archivo vive en el servidor fuera del repo y no hay ningún
+    // paso de deploy donde correr una migración a mano.
+    this.migraciones = {};
 
     this.saveTimeout = null;
     this.isSaving = false;
@@ -102,6 +117,7 @@ export class LeaderboardStore {
             this.cuentas = parsed.cuentas || {};
             this.apodos = parsed.apodos || {};
             this.records = parsed.records || {};
+            this.migraciones = parsed.migraciones || {};
             this.migrarHandles();
           }
         } catch (parseErr) {
@@ -119,6 +135,9 @@ export class LeaderboardStore {
           this.records = {};
         }
       }
+      // Después de cargar, y también con el archivo vacío: un store nuevo no
+      // tiene nada que reparar, pero igual queda anotado como hecho.
+      this.aplicarDiasExcluidos();
     } catch (err) {
       console.error("[leaderboard] Error inicializando almacenamiento:", err);
     }
@@ -186,6 +205,7 @@ export class LeaderboardStore {
         cuentas: this.cuentas,
         apodos: this.apodos,
         records: this.records,
+        migraciones: this.migraciones,
       });
 
       const tempFile = `${this.filePath}.tmp.${Date.now()}`;
@@ -303,8 +323,12 @@ export class LeaderboardStore {
     };
 
     const ultimo = Number(stats.lastPuzzle);
+    // Con días excluidos de por medio, "ayer" es el día contable anterior, y un
+    // último día jugado que cayó en uno excluido cuenta como el contable previo.
+    const ultimoC = Number.isFinite(ultimo) ? ultimoContable(ultimo, this.diasExcluidos) : NaN;
     const rachaViva =
-      Number.isFinite(ultimo) && Number.isFinite(actual) && (ultimo === actual || ultimo === actual - 1);
+      Number.isFinite(ultimoC) && Number.isFinite(actual)
+      && (ultimoC === actual || ultimoC === diaAnterior(actual, this.diasExcluidos));
 
     const importada = rachaViva ? Math.max(0, Number(stats.streak) || 0) : 0;
 
@@ -359,6 +383,160 @@ export class LeaderboardStore {
 
     this.scheduleSave();
     return { ok: true, apodo: limpio };
+  }
+
+  /**
+   * Repara las rachas que cortó un día excluido ANTES de que existiera la regla.
+   *
+   * La regla de `recordCompletion` sólo protege de acá en adelante. Pero el
+   * incidente del 4 de noviembre ya pasó: quien venía con racha y perdió ese
+   * día quedó en cero, y quien no lo jugó y volvió el 5 quedó en uno, porque el
+   * 206 lo separaba del 205. Cambiar la regla no le devuelve nada a ninguno de
+   * los dos. Esto sí.
+   *
+   * EL PROBLEMA ES QUE LA RACHA ANTERIOR NO ESTÁ GUARDADA EN NINGÚN LADO. El
+   * historial lleva sólo el agregado, y la derrota del 206 lo pisó con cero.
+   * Lo que sí está es el ranking de cada día —`daily`, los últimos 30—, así que
+   * la racha se reconstruye desde ahí: se recorre hacia atrás desde el último
+   * día jugado contando victorias seguidas, salteando los días excluidos.
+   *
+   * Cuando la racha es más larga que la ventana —30 días ganados seguidos—, el
+   * recorrido llega al día más viejo guardado sin cortarse y no se sabe cuánto
+   * más atrás seguía. Ahí se usa `maxStreak`, que es el único dato que una
+   * derrota no toca: una racha de 30 días que venía en curso es, casi seguro, el
+   * récord de quien la llevaba. Sólo fallaría si esa misma persona hubiera
+   * tenido antes OTRA racha todavía más larga, y en los meses que tiene Pelardle
+   * no entran dos rachas de treinta. Igual se cuenta y se informa en el log.
+   *
+   * Corre UNA sola vez por día excluido, anotado en `migraciones`. Repetirla
+   * restaría dos veces la partida del día excluido, y recorrer `daily` en
+   * arranques futuros daría rachas recortadas cuando esos días salgan de la
+   * ventana de 30.
+   */
+  aplicarDiasExcluidos() {
+    if (this.diasExcluidos.size === 0) return;
+
+    const hechos = new Set((this.migraciones.diasExcluidos || []).map(Number));
+    const pendientes = [...this.diasExcluidos].filter((d) => !hechos.has(d)).sort((a, b) => a - b);
+    if (pendientes.length === 0) return;
+
+    const marcar = () => {
+      this.migraciones.diasExcluidos = [...hechos, ...pendientes].sort((a, b) => a - b);
+      this.scheduleSave();
+    };
+
+    const dias = Object.keys(this.daily).map(Number).filter(Number.isFinite);
+    if (dias.length === 0) {
+      // Sin ningún ranking diario no hay evidencia de qué jugó cada uno, y
+      // reconstruir desde la nada pondría a todos en cero. Un store sin datos
+      // tampoco tiene nada que reparar.
+      marcar();
+      return;
+    }
+    const masViejo = Math.min(...dias);
+    const primero = pendientes[0];
+
+    const resultado = (pId, d) => (this.daily[d] || []).find((e) => e.playerId === pId);
+
+    let reparados = 0, recortados = 0, ganaronExcluido = 0, partidasQuitadas = 0;
+
+    for (const [pId, h] of Object.entries(this.history)) {
+      const ultimo = Number(h.lastPuzzle);
+      // Quien no jugó desde antes del primer día excluido no fue tocado por él:
+      // de su racha se ocupa la regla nueva la próxima vez que juegue.
+      if (!Number.isFinite(ultimo) || ultimo < primero) continue;
+
+      // Lo que había antes de tocar nada. Hace falta para dos cosas: saber si la
+      // racha en curso era la dueña del récord, y —si el jugador GANÓ el día
+      // excluido— recuperar la racha exacta, que en ese caso nunca se cortó.
+      const rachaVieja = Number(h.currentStreak) || 0;
+      const rachaEraRecord = rachaVieja > 0 && rachaVieja === Number(h.maxStreak);
+
+      // 1. Fuera de los contadores las partidas de los días excluidos.
+      let victoriasExcluidas = 0;
+      for (const dia of pendientes) {
+        const r = resultado(pId, dia);
+        if (!r) continue;
+        h.gamesPlayed = Math.max(0, (Number(h.gamesPlayed) || 0) - 1);
+        partidasQuitadas++;
+        if (r.solved) {
+          h.gamesWon = Math.max(0, (Number(h.gamesWon) || 0) - 1);
+          victoriasExcluidas++;
+        }
+      }
+      const ganoAlguno = victoriasExcluidas > 0;
+      if (ganoAlguno) ganaronExcluido++;
+
+      // 2. El último día CONTABLE que jugó.
+      let u = ultimoContable(ultimo, this.diasExcluidos);
+      while (u >= masViejo && !resultado(pId, u)) u = diaAnterior(u, this.diasExcluidos);
+      if (u < masViejo) {
+        // No jugó ningún día contable dentro de la ventana: su racha ya estaba
+        // cortada por días salteados antes del incidente.
+        h.currentStreak = 0;
+        h.lastPuzzle = null;
+        reparados++;
+        continue;
+      }
+
+      // 3. Victorias seguidas desde ahí hacia atrás. Las del lado de acá del
+      //    incidente se cuentan aparte, para el caso de la ventana recortada.
+      let racha = 0, despues = 0, recortada = false;
+      for (let d = u; ; d = diaAnterior(d, this.diasExcluidos)) {
+        const r = resultado(pId, d);
+        if (!r) { recortada = d < masViejo; break; }
+        if (!r.solved) break;
+        racha++;
+        if (d > primero) despues++;
+      }
+
+      if (recortada) {
+        /**
+         * La racha venía de antes del día más viejo guardado, así que hay que
+         * saber cuánto valía al llegar al incidente. Hay dos casos, y sólo uno
+         * se estima:
+         *
+         *  - Si GANÓ el día excluido, su racha vieja nunca se cortó: todavía
+         *    lleva la cuenta entera, con el día excluido y lo de después
+         *    adentro. Restándoselos queda el valor EXACTO. (La primera versión
+         *    usaba el récord también acá, y el test lo agarró: el récord ya
+         *    incluía las victorias de después del incidente, así que se
+         *    sumaban dos veces.)
+         *  - Si lo perdió o no lo jugó, la racha vieja quedó en cero y lo único
+         *    que sobrevive es el récord (ver arriba por qué es una buena
+         *    estimación). Las victorias de después no pueden haberlo subido: son
+         *    una o dos, contra una racha que llenaba la ventana de treinta.
+         */
+        const previa = ganoAlguno
+          ? Math.max(0, rachaVieja - victoriasExcluidas - despues)
+          : Number(h.maxStreak) || 0;
+        racha = Math.max(racha, previa + despues);
+        recortados++;
+      }
+
+      h.currentStreak = racha;
+      h.lastPuzzle = u;
+      /**
+       * El récord no baja nunca, salvo en un caso que se puede probar: quien
+       * GANÓ el día excluido y cuya racha en curso era el récord. Esa victoria
+       * le sumó uno a todo lo que vino después, récord incluido, y ya no cuenta.
+       * Si el récord era de una racha anterior no se toca: no hay cómo saber si
+       * la victoria excluida lo había inflado, y bajarle a alguien un récord
+       * legítimo sería peor que dejarle uno de más.
+       */
+      const record = Number(h.maxStreak) || 0;
+      h.maxStreak = ganoAlguno && rachaEraRecord
+        ? Math.max(racha, record - victoriasExcluidas)
+        : Math.max(record, racha);
+      reparados++;
+    }
+
+    marcar();
+    console.log(
+      `[leaderboard] Días excluidos ${pendientes.join(", ")}: ${reparados} historiales reparados, `
+      + `${partidasQuitadas} partidas quitadas de las estadísticas, ${recortados} rachas más largas que la `
+      + `ventana de ${MAX_SAVED_PUZZLES} días estimadas por el récord, ${ganaronExcluido} que habían ganado el día excluido.`,
+    );
   }
 
   /**
@@ -523,6 +701,7 @@ export class LeaderboardStore {
         solved: record.solved,
         finished: true,
         alreadyFinished: true,
+        estadisticas: this.estadisticasDe(pId),
       };
     }
 
@@ -545,6 +724,26 @@ export class LeaderboardStore {
       attempt: record.attemptsCount,
       solved: record.solved,
       finished: record.finished,
+      // Las estadísticas del jugador, sólo cuando la partida termina.
+      //
+      // Es lo que le permite al navegador mostrar la racha que lleva el
+      // servidor también a los anónimos, que no tienen sesión y por lo tanto no
+      // pueden pedir sus récords. Es la propia identidad del que acaba de jugar,
+      // así que no expone nada que no tuviera ya.
+      ...(record.finished ? { estadisticas: this.estadisticasDe(pId) } : {}),
+    };
+  }
+
+  /** Las estadísticas de Pelardle de un jugador, tal como las lleva el servidor. */
+  estadisticasDe(playerId) {
+    const h = this.history[String(playerId)];
+    if (!h) return null;
+    return {
+      played: Number(h.gamesPlayed) || 0,
+      wins: Number(h.gamesWon) || 0,
+      currentStreak: Number(h.currentStreak) || 0,
+      maxStreak: Number(h.maxStreak) || 0,
+      lastPuzzle: h.lastPuzzle === null || h.lastPuzzle === undefined ? null : Number(h.lastPuzzle),
     };
   }
 
@@ -580,6 +779,14 @@ export class LeaderboardStore {
     });
 
     // 2. Historial Acumulado
+    //
+    // Un día excluido llega hasta acá y no más: su resultado queda en el ranking
+    // de ese día —que existió y es parte del chiste— pero no suma jugada, no
+    // suma ni corta racha, y no se anota como último día jugado. Si se anotara,
+    // el día siguiente se compararía contra él y el que jugó el 205, perdió el
+    // 206 y volvió el 207 quedaría igual que antes: cortado.
+    if (this.diasExcluidos.has(Number(puzzle))) return;
+
     if (!this.history[playerId]) {
       this.history[playerId] = {
         playerId,
@@ -598,7 +805,11 @@ export class LeaderboardStore {
     // El puzzle llega como string desde la ruta HTTP; se normaliza a número
     // porque abajo hace falta compararlo con el día hábil anterior.
     const puzzleNum = Number(puzzle);
-    const ultimoNum = h.lastPuzzle === null || h.lastPuzzle === undefined ? null : Number(h.lastPuzzle);
+    // Se normaliza por si el último día jugado quedó en un día excluido (alguien
+    // que no volvió a jugar desde antes de que existiera la regla).
+    const ultimoNum = h.lastPuzzle === null || h.lastPuzzle === undefined
+      ? null
+      : ultimoContable(Number(h.lastPuzzle), this.diasExcluidos);
 
     // Solo actualizar racha si no habíamos registrado ya este mismo puzzle
     if (ultimoNum !== puzzleNum) {
@@ -609,7 +820,9 @@ export class LeaderboardStore {
         // La racha se corta si te salteaste algún día hábil. Sin esta
         // comparación sería simplemente el total de victorias, y mostraría
         // un número distinto al que calcula el cliente en el mismo modal.
-        const consecutivo = ultimoNum === puzzleNum - 1;
+        // "El día anterior" es el anterior CONTABLE: con el 206 excluido, el
+        // anterior al 207 es el 205.
+        const consecutivo = ultimoNum === diaAnterior(puzzleNum, this.diasExcluidos);
         h.currentStreak = consecutivo ? h.currentStreak + 1 : 1;
         if (h.currentStreak > h.maxStreak) {
           h.maxStreak = h.currentStreak;

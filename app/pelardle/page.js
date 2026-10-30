@@ -5,6 +5,10 @@ import Link from "next/link";
 import { useSocialCredit } from "../SocialCreditContext";
 import { quienSoy, entrarConGoogle } from "../lib/sesionCliente";
 import { sincronizarRecords } from "../lib/recordsCliente";
+// El mismo archivo que usa el servicio: si la lista de días excluidos viviera en
+// dos lados, alcanzaría con actualizar uno para que la racha del navegador y la
+// del servidor dejaran de coincidir.
+import { esExcluido, diaAnterior, ultimoContable } from "../../multiplayer-server/pelardle-excluidos.js";
 
 const KEY_ROWS = [
   ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
@@ -107,8 +111,12 @@ export default function PelardlePage() {
           if (res?.records?.pelardle) {
             setStats((prev) => ({
               ...prev,
-              played: Math.max(prev.played, Number(res.records.pelardle.played) || 0),
-              wins: Math.max(prev.wins, Number(res.records.pelardle.wins) || 0),
+              // Jugadas y victorias también son del servidor, igual que la racha:
+              // tomar el máximo contra lo local mantenía contada la partida del
+              // incidente del 4 de noviembre, que el servidor ya sacó. Un
+              // historial vacío no cuenta como respuesta (ver `finish`).
+              played: Number(res.records.pelardle.played) > 0 ? Number(res.records.pelardle.played) : prev.played,
+              wins: Number(res.records.pelardle.played) > 0 ? Number(res.records.pelardle.wins) || 0 : prev.wins,
               // La racha en curso la decide el servidor, no el máximo contra lo local.
               streak: Number(res.records.pelardle.currentStreak !== undefined ? res.records.pelardle.currentStreak : res.records.pelardle.streak) || 0,
               maxStreak: Math.max(prev.maxStreak, Number(res.records.pelardle.maxStreak) || 0),
@@ -123,8 +131,9 @@ export default function PelardlePage() {
       if (e?.detail?.pelardle) {
         setStats((prev) => ({
           ...prev,
-          played: Math.max(prev.played, Number(e.detail.pelardle.played) || 0),
-          wins: Math.max(prev.wins, Number(e.detail.pelardle.wins) || 0),
+          // Del servidor, con el mismo criterio que arriba.
+          played: Number(e.detail.pelardle.played) > 0 ? Number(e.detail.pelardle.played) : prev.played,
+          wins: Number(e.detail.pelardle.played) > 0 ? Number(e.detail.pelardle.wins) || 0 : prev.wins,
           // La racha en curso la decide el servidor, no el máximo contra lo local.
           streak: Number(e.detail.pelardle.currentStreak !== undefined ? e.detail.pelardle.currentStreak : e.detail.pelardle.streak) || 0,
           maxStreak: Math.max(prev.maxStreak, Number(e.detail.pelardle.maxStreak) || 0),
@@ -253,25 +262,59 @@ export default function PelardlePage() {
     setTimeout(() => setShake(false), 500);
   }, []);
 
-  const finish = useCallback((outcome, played, word, res) => {
+  const finish = useCallback((outcome, played, word, res, servidor) => {
     setStatus(outcome);
     setAnswer(word);
     setResolucion(res || null);
 
     setStats((prev) => {
-      const consecutive = prev.lastPuzzle === meta.puzzle - 1;
-      const streak = outcome === "won" ? (consecutive ? prev.streak + 1 : 1) : 0;
-      const dist = [...prev.dist];
-      if (outcome === "won") dist[played.length - 1] = (dist[played.length - 1] || 0) + 1;
+      // Un día excluido —el incidente del 4 de noviembre— no cuenta para nada:
+      // ni jugada, ni racha, ni distribución. Hoy ya no se puede jugar ese día,
+      // pero la regla está acá igual que en el servidor para que nunca difieran.
+      const excluido = esExcluido(meta.puzzle);
 
-      const next = {
-        played: prev.played + 1,
-        wins: prev.wins + (outcome === "won" ? 1 : 0),
-        streak,
-        maxStreak: Math.max(prev.maxStreak, streak),
-        lastPuzzle: meta.puzzle,
-        dist
-      };
+      const dist = [...prev.dist];
+      if (outcome === "won" && !excluido) dist[played.length - 1] = (dist[played.length - 1] || 0) + 1;
+
+      let next;
+      if (servidor && Number(servidor.played) > 0) {
+        /**
+         * Si el servidor contestó, se muestran SUS números. Las estadísticas de
+         * Pelardle las lleva el servidor —es quien cuenta los intentos— y además
+         * es el único que pudo reparar la racha del incidente: después de una
+         * derrota, lo que había antes ya no está en el navegador.
+         *
+         * Se exige `played > 0` porque un historial vacío no es una respuesta,
+         * es la ausencia de una (un jugador podado del histórico, o un servicio
+         * recién levantado), y adoptarlo borraría lo que el navegador sí tiene.
+         * La distribución sí es local: el servidor no la lleva.
+         */
+        next = {
+          played: Number(servidor.played) || 0,
+          wins: Number(servidor.wins) || 0,
+          streak: Number(servidor.currentStreak) || 0,
+          maxStreak: Math.max(prev.maxStreak, Number(servidor.maxStreak) || 0),
+          lastPuzzle: servidor.lastPuzzle !== null && servidor.lastPuzzle !== undefined
+            ? Number(servidor.lastPuzzle) : prev.lastPuzzle,
+          dist,
+        };
+      } else if (excluido) {
+        next = { ...prev, dist };
+      } else {
+        // Sin servidor: la misma cuenta que hace él, salteando los excluidos.
+        const ultimo = prev.lastPuzzle === null || prev.lastPuzzle === undefined
+          ? null : ultimoContable(prev.lastPuzzle);
+        const consecutive = ultimo === diaAnterior(meta.puzzle);
+        const streak = outcome === "won" ? (consecutive ? prev.streak + 1 : 1) : 0;
+        next = {
+          played: prev.played + 1,
+          wins: prev.wins + (outcome === "won" ? 1 : 0),
+          streak,
+          maxStreak: Math.max(prev.maxStreak, streak),
+          lastPuzzle: meta.puzzle,
+          dist
+        };
+      }
 
       try { localStorage.setItem(STATS_KEY, JSON.stringify(next)); } catch (e) { /* noop */ }
       sincronizarRecords({ pelardle: next });
@@ -324,10 +367,10 @@ export default function PelardlePage() {
       setTimeout(() => {
         setRevealRow(-1);
         if (data.solved) {
-          finish("won", next, data.answer, null);
+          finish("won", next, data.answer, null, data.estadisticas);
           fetchBoard(meta.puzzle);
         } else if (data.answer) {
-          finish("lost", next, data.answer, data.resolucion);
+          finish("lost", next, data.answer, data.resolucion, data.estadisticas);
           fetchBoard(meta.puzzle);
         } else {
           deductCredit(FAIL_COST, `pelardle-${meta.puzzle}-fail-${next.length}`);
@@ -622,6 +665,8 @@ export default function PelardlePage() {
                   <Stat label="Racha" value={stats.streak} />
                   <Stat label="Mejor" value={stats.maxStreak} />
                 </div>
+
+                <p className="pel-incidente">Estadísticas excluyendo el incidente del 4 de Noviembre</p>
 
                 <p className="pel-streaknote">
                   La racha tiene tolerancia sindical: los días que el sitio está cerrado no la cortan.
@@ -951,6 +996,12 @@ function PelardleStyles() {
       .pel-statvalue { font-size: 1.5rem; font-weight: 900; }
       .pel-statlabel { font-size: 0.6rem; color: rgba(255,255,255,0.45); text-transform: uppercase; letter-spacing: 0.06em; }
       .pel-streaknote { font-size: 0.66rem; color: rgba(255,255,255,0.35); margin: 0 0 16px; line-height: 1.4; }
+      /* Va pegada a la grilla y en el tono de una nota al pie oficial: la gracia
+         es que lo diga con la seriedad de una resolución. */
+      .pel-incidente {
+        font-size: 0.68rem; font-style: italic; letter-spacing: 0.02em;
+        color: rgba(255, 196, 0, 0.75); margin: -4px 0 6px; line-height: 1.4; text-align: center;
+      }
 
       .pel-dist { display: flex; flex-direction: column; gap: 4px; margin-bottom: 20px; }
       .pel-distrow { display: flex; align-items: center; gap: 8px; }

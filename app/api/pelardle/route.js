@@ -223,6 +223,7 @@ export async function POST(request) {
     // acá cayéramos al valor del cliente, un attempt:6 inventado revelaría
     // la palabra en el primer intento, que es justo lo que esto viene a evitar.
     let attempt = null;
+    let estadisticas = null;
 
     try {
       const mpRes = await fetch("http://127.0.0.1:9315/pelardle/attempt", {
@@ -243,6 +244,9 @@ export async function POST(request) {
         if (mpData && typeof mpData.attempt === "number") {
           attempt = mpData.attempt;
         }
+        if (mpData && mpData.estadisticas) {
+          estadisticas = mpData.estadisticas;
+        }
       }
     } catch (_svcErr) {
       // Servicio caído: se sigue jugando, pero sin revelar la palabra por
@@ -255,6 +259,11 @@ export async function POST(request) {
 
     if (solved || exhausted) {
       payload.answer = answer;
+      // Las estadísticas que lleva el servidor, para que la página muestre ésas
+      // y no las que calcula por su cuenta. Es la única forma de que un anónimo
+      // —que no tiene sesión y no puede pedir sus récords— vea la racha
+      // reparada del incidente del 4 de noviembre.
+      if (estadisticas) payload.estadisticas = estadisticas;
     }
     if (exhausted) {
       payload.resolucion = `${RESOLUCIONES[index % RESOLUCIONES.length]} "${answer}".`;

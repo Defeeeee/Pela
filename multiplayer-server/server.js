@@ -15,6 +15,7 @@ import {
 import { cargarPoliticas } from "./politica-bots.js";
 import { cargarPolitica as cargarPoliticaEscape } from "./politica-escape.js";
 import { LeaderboardStore } from "./leaderboard.js";
+import { DIAS_EXCLUIDOS_PELARDLE } from "./pelardle-excluidos.js";
 import { escenaPublica, registrarIntento as registrarPalas } from "./palas.js";
 import { puzzleDelDia, registrarIntento as registrarBitGolf } from "./bitgolf.js";
 import { secuenciaPublica, registrarIntento as registrarPila } from "./pila.js";
@@ -61,7 +62,10 @@ async function identidadDeSocket(socket) {
   }
 }
 
-const leaderboardStore = new LeaderboardStore();
+// El de Pelardle es el ÚNICO store que recibe días excluidos: el incidente del 4
+// de noviembre fue de Pelardle, y los demás juegos diarios usan la misma clase
+// con sus propios archivos.
+const leaderboardStore = new LeaderboardStore({ diasExcluidos: DIAS_EXCLUIDOS_PELARDLE });
 leaderboardStore.init().catch((err) => {
   console.error("[pela-multiplayer] Error iniciando LeaderboardStore:", err);
 });
