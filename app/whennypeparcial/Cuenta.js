@@ -2,8 +2,8 @@
 
 import { useEffect, useState } from 'react';
 
-// Fecha del parcial (hora argentina). La hora es un supuesto: cambiarla acá.
-const PARCIAL = new Date('2026-12-09T09:00:00-03:00');
+// Fecha del parcial: miércoles 9/12 a las 10 (hora argentina).
+const PARCIAL = new Date('2026-12-09T10:00:00-03:00');
 const DURACION_MS = 3 * 60 * 60 * 1000; // cuánto dura "is NOW"
 const HORA = 60 * 60 * 1000;
 
