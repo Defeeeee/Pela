@@ -56,6 +56,11 @@ export async function proxy(request) {
     return NextResponse.next()
   }
 
+  // El contador del parcial se consulta justo cuando se estudia: de noche y el finde.
+  if (pathname === '/whennypeparcial') {
+    return NextResponse.next()
+  }
+
   const isProd = process.env.NODE_ENV === 'production'
   
   // 3. GOD MODE BYPASS
